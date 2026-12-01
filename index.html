@@ -69,6 +69,7 @@ footer{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 16px;
 footer .grp{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 footer .sp{flex:1}
 select{height:44px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);padding:0 10px}
+#micSel{max-width:230px;text-overflow:ellipsis}
 .vol{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--mute);height:44px;padding:0 10px;border:1px solid var(--line);border-radius:12px;background:var(--panel2)}
 .vol input{width:80px;accent-color:var(--acc)}
 details.tips{position:absolute;right:14px;top:14px;max-width:min(420px,calc(100% - 28px));background:#15161fef;border:1px solid var(--line);border-radius:14px;font-size:14px}
@@ -145,6 +146,7 @@ details.tips li{margin:6px 0}
     <div class="grp">
       <button class="btn primary" id="shareBtn">Share my screen</button>
       <button class="btn" id="micBtn" title="Optional voice chat, instead of Discord">Voice chat: off</button>
+      <select id="micSel" aria-label="Microphone" title="Microphone" hidden></select>
       <select id="quality" aria-label="Quality">
         <option value="smooth">720p · 60 fps</option>
         <option value="sharp">1080p · 60 fps</option>
@@ -461,12 +463,64 @@ st.q = QUALITY[store.get('mado-q')] ? store.get('mado-q') : 'smooth'; $('#qualit
 st.buf = store.get('mado-buf') === '150' ? 150 : 0; $('#buffer').value = String(st.buf);
 
 /* ---------- voice chat (optional) ---------- */
+st.micId = store.get('mado-mic') || '';
+const micConstraints = id => ({ audio: Object.assign(
+  { echoCancellation:true, noiseSuppression:true, autoGainControl:true },
+  id ? { deviceId:{ exact:id } } : {}) });
+async function openMic(id){
+  try { return await navigator.mediaDevices.getUserMedia(micConstraints(id)); }
+  catch (e) {   // the saved mic was unplugged or renamed: fall back to the system default
+    if (id && ['OverconstrainedError','NotFoundError','NotReadableError'].includes(e.name)) return navigator.mediaDevices.getUserMedia(micConstraints(''));
+    throw e;
+  }
+}
+// Put a new mic stream in place, swapping it into the live call without reconnecting.
+async function useMic(stream){
+  const track = stream.getAudioTracks()[0];
+  track.enabled = !st.micMuted;
+  track.addEventListener('ended', async () => {   // e.g. headset unplugged mid-call
+    if (st.left || st.mic !== stream) return;
+    try { await useMic(await openMic('')); toast('That microphone disconnected, so Mado switched to the default one.', 'warn'); } catch {}
+  });
+  const old = st.mic; st.mic = stream;
+  const sender = st.micCall?.peerConnection?.getSenders().find(s => s.track?.kind === 'audio');
+  if (sender) { try { await sender.replaceTrack(track); } catch { startMicCall(); } }
+  old?.getTracks().forEach(t => t.stop());
+  fillMics();
+}
+async function fillMics(){
+  const sel = $('#micSel');
+  let mics = [];
+  try { mics = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput'); } catch {}
+  sel.textContent = '';
+  mics.forEach((d, i) => {
+    const o = document.createElement('option');
+    o.value = d.deviceId;
+    o.textContent = (d.label || 'Microphone ' + (i + 1)).replace(/^Default - /, 'Default: ');
+    sel.appendChild(o);
+  });
+  const active = st.mic?.getAudioTracks()[0]?.getSettings().deviceId;
+  if (active && mics.some(d => d.deviceId === active)) sel.value = active;
+  else if (mics.some(d => d.deviceId === st.micId)) sel.value = st.micId;
+  sel.hidden = !st.mic || mics.length === 0;   // device names are only visible once the mic is allowed
+}
+$('#micSel').onchange = async e => {
+  st.micId = e.target.value; store.set('mado-mic', st.micId);
+  if (!st.mic) return;
+  try {
+    await useMic(await openMic(st.micId));
+    toast('Now using: ' + (st.mic.getAudioTracks()[0]?.label || 'selected microphone'));
+  } catch (err) { toast('Couldn\'t switch microphone: ' + err.message, 'bad'); fillMics(); }
+};
+navigator.mediaDevices?.addEventListener?.('devicechange', fillMics);
+
 $('#micBtn').onclick = async () => {
   if (!st.mic) {
-    try { st.mic = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } }); }
+    st.micMuted = false;
+    try { await useMic(await openMic(st.micId)); }
     catch (e) { toast('Couldn\'t use the microphone: ' + e.message, 'bad'); return; }
-    st.micMuted = false; startMicCall();
-    toast('Voice chat on. Mute yourself on Discord (or leave the call) so you don\'t hear each other twice.', '', 8000);
+    startMicCall();
+    toast('Voice chat on. Pick your microphone in the menu next to the button. Mute yourself on Discord so you don\'t hear each other twice.', '', 9000);
   } else {
     st.micMuted = !st.micMuted;
     st.mic.getAudioTracks().forEach(t => t.enabled = !st.micMuted);
